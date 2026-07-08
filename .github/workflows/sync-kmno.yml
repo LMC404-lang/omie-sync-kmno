@@ -4,7 +4,7 @@ on:
   schedule:
     # A cada 6 horas. Ajusta o cron conforme a urgência real — Omie tem
     # rate limit, então não vale a pena rodar de minuto em minuto.
-    - cron: '0 */6 * * *'
+    - cron: '0 */2 * * *'
   workflow_dispatch: {}  # permite rodar manualmente pelo botão "Run workflow" no GitHub
 
 jobs:
