@@ -1,0 +1,29 @@
+name: Sync Conta Corrente KMNO
+
+on:
+  schedule:
+    # A cada 6 horas. Ajusta o cron conforme a urgência real — Omie tem
+    # rate limit, então não vale a pena rodar de minuto em minuto.
+    - cron: '0 */6 * * *'
+  workflow_dispatch: {}  # permite rodar manualmente pelo botão "Run workflow" no GitHub
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Rodar sync
+        env:
+          OMIE_APP_KEY_KMNO: ${{ secrets.OMIE_APP_KEY_KMNO }}
+          OMIE_APP_SECRET_KMNO: ${{ secrets.OMIE_APP_SECRET_KMNO }}
+          SUPABASE_URL_KMNO: ${{ secrets.SUPABASE_URL_KMNO }}
+          SUPABASE_SERVICE_KEY_KMNO: ${{ secrets.SUPABASE_SERVICE_KEY_KMNO }}
+        run: node scripts/sync-conta-corrente.js

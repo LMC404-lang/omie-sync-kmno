@@ -1,0 +1,13 @@
+{
+  "name": "omie-sync-kmno",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sync de Conta Corrente (cadastro + extrato) da KMNO, Omie -> Supabase",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "sync": "node scripts/sync-conta-corrente.js"
+  }
+}
