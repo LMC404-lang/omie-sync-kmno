@@ -1,19 +1,18 @@
 /**
  * Sync de Conta Corrente (cadastro + saldo) da KMNO — Omie -> Supabase.
  *
- * Popula/atualiza:
- *   - omie_current_accounts             (cadastro das contas)
- *   - omie_current_account_transactions (extrato/lançamentos, opcional — ver FETCH_MOVIMENTOS)
+ * Popula/atualiza omie_current_accounts: cadastro das contas (nome, tipo,
+ * fluxo_caixa) + saldo_atual (pego já pronto do Omie via
+ * financas/extrato — ver abaixo). Não grava lançamento individual em
+ * lugar nenhum -- não precisa, o Omie já entrega o saldo calculado.
  *
- * ATENÇÃO — precisa confirmar antes de rodar em produção:
- *   O nome exato do endpoint de Extrato ("financas/extratocc" / call "ListarExtrato")
- *   abaixo é o mais provável dado os campos de request/response que já confirmamos
- *   (nCodCC, cExibirApenasSaldo, nSaldoAtual, cFluxoCaixa, listaMovimentos), mas eu
- *   não consegui confirmar isso contra a documentação oficial (sem acesso à internet
- *   neste ambiente). CONFIRA em developer.omie.com.br -> módulo "Contas Correntes"
- *   -> "Extrato de Conta Corrente" antes de considerar isso pronto pra produção.
- *   Se o nome do endpoint/call estiver errado, o Omie deve responder com um erro
- *   claro de "chamada não encontrada" — ajuste ENDPOINT_EXTRATO/CALL_EXTRATO abaixo.
+ * ENDPOINT CONFIRMADO por teste real em 08/07/2026:
+ *   https://app.omie.com.br/api/v1/financas/extrato/ , call "ListarExtrato".
+ *   Uma tentativa anterior de calcular o saldo somando manualmente os
+ *   lançamentos de omie_current_account_transactions deu resultado errado
+ *   (uma conta apareceu com quase R$500 mil negativo, quando o valor real
+ *   era positivo e modesto) — por isso a mudança pra usar o nSaldoAtual
+ *   que o próprio Omie calcula, em vez de somar nós mesmos.
  *
  * Variáveis de ambiente esperadas (configurar como GitHub Secrets, nunca commitar):
  *   OMIE_APP_KEY_KMNO       - App Key da KMNO no Omie
@@ -28,29 +27,23 @@ const OMIE_APP_SECRET = process.env.OMIE_APP_SECRET_KMNO;
 const SUPABASE_URL = process.env.SUPABASE_URL_KMNO;
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY_KMNO;
 
-// Se true, além do cadastro das contas, também busca e grava o extrato de cada
-// conta (mais chamadas de API — uma por conta). Se false, só atualiza o
-// cadastro (omie_current_accounts) e deixa os lançamentos como estão.
-//
-// ATENÇÃO: false por padrão porque testei ao vivo (via pg_net direto no
-// Supabase) e não achei o call certo do endpoint de extrato/lançamentos —
-// ver README, seção "Status". Com true, vai logar erro em toda conta até
-// isso ser corrigido. Só muda pra true depois de confirmar
-// ENDPOINT_EXTRATO/CALL_EXTRATO contra a documentação real do Omie.
-const FETCH_MOVIMENTOS = false;
-
-// Quantos dias pra trás buscar no extrato, a partir de hoje. Usa a
-// saldo_data da própria conta como início se ela for mais recente que isso
-// (evita perder lançamentos antigos na primeira execução, sem pedir o
-// histórico inteiro toda vez depois).
-const DIAS_EXTRATO_FALLBACK = 120;
-
 const ENDPOINT_CADASTRO = 'https://app.omie.com.br/api/v1/geral/contacorrente/';
 const CALL_CADASTRO = 'ListarContasCorrentes';
 
-// Ver aviso no topo do arquivo — confirmar antes de produção.
-const ENDPOINT_EXTRATO = 'https://app.omie.com.br/api/v1/financas/extratocc/';
+// CONFIRMADO por teste real (08/07/2026): financas/extrato/ + ListarExtrato.
+// Retorna nSaldoAtual já calculado pelo Omie -- não precisa somar
+// lançamento nenhum manualmente (uma tentativa anterior de somar os
+// lançamentos deu resultado errado por um bug na soma; esse endpoint
+// evita esse problema porque o Omie já faz a conta internamente).
+//
+// LIMITE IMPORTANTE: o período máximo por chamada é de ~90 dias -- pedir
+// um período maior faz o Omie silenciosamente cortar o dPeriodoFinal.
+// Por isso sempre pedimos os últimos 89 dias até hoje: isso é suficiente
+// pra pegar o nSaldoAtual correto de HOJE (o Omie já contabiliza o saldo
+// anterior ao período internamente, não zera do zero).
+const ENDPOINT_EXTRATO = 'https://app.omie.com.br/api/v1/financas/extrato/';
 const CALL_EXTRATO = 'ListarExtrato';
+const DIAS_JANELA_EXTRATO = 89;
 
 function assertEnv() {
   const faltando = [
@@ -148,68 +141,45 @@ async function syncCadastroContas() {
   return contas;
 }
 
-async function syncExtratoConta(conta) {
+// Busca o saldo já calculado pelo Omie (nSaldoAtual) pra UMA conta, usando
+// uma janela de até 89 dias terminando hoje. Não grava lançamento nenhum
+// em omie_current_account_transactions -- só atualiza o saldo_atual da
+// própria conta em omie_current_accounts, que é tudo que o card "Saldo
+// dos Bancos" do dashboard precisa.
+async function syncSaldoConta(conta) {
   const hoje = new Date();
-  const fallback = new Date(hoje.getTime() - DIAS_EXTRATO_FALLBACK * 24 * 60 * 60 * 1000);
-  const dataInicioObj = conta.saldo_data
-    ? new Date(paraDataIso(conta.saldo_data))
-    : fallback;
-  const dataInicio = dataInicioObj > fallback ? fallback : dataInicioObj; // usa a mais antiga das duas, pra não perder lançamento
+  const inicio = new Date(hoje.getTime() - DIAS_JANELA_EXTRATO * 24 * 60 * 60 * 1000);
 
   const param = {
     nCodCC: conta.nCodCC,
     cCodIntCC: conta.cCodIntCC || '',
-    dPeriodoInicial: paraDataBr(dataInicio.toISOString().slice(0, 10)),
+    dPeriodoInicial: paraDataBr(inicio.toISOString().slice(0, 10)),
     dPeriodoFinal: paraDataBr(hoje.toISOString().slice(0, 10)),
-    cExibirApenasSaldo: 'N', // "N" pra trazer listaMovimentos; "S" traria só o saldo, sem lançamentos
+    cExibirApenasSaldo: 'S',
   };
 
   const resp = await omieCall(ENDPOINT_EXTRATO, CALL_EXTRATO, param);
-  const movimentos = resp.listaMovimentos || [];
-
-  const rows = movimentos.map(m => ({
-    omie_id: String(m.nCodLancamento),
-    cod_lanc: m.nCodLancamento,
-    cod_int_lanc: m.cCodIntLanc || null,
-    cod_agrup: m.nCodLancRelac || null,
-    cod_cc: conta.nCodCC,
-    dt_lanc: m.dDataLancamento ? paraDataIso(m.dDataLancamento) : null,
-    dt_emissao: m.dDataLancamento ? paraDataIso(m.dDataLancamento) : null,
-    valor_lanc: m.nValorDocumento ?? m.nSaldo ?? 0,
-    cod_categoria: m.cCodCategoria || null,
-    tipo: m.cTipoDocumento || null,
-    num_doc: m.cNumero || null,
-    cod_cliente: m.nCodCliente || null,
-    cod_projeto: null,
-    cod_departamento: null,
-    cod_titulo: null,
-    observacao: m.cObservacoes || null,
-    origem: m.cOrigem || null,
-    natureza: m.cNatureza || null,
-    dt_conciliacao: m.dDataConciliacao ? paraDataIso(m.dDataConciliacao) : null,
-    synced_at: new Date().toISOString(),
-  }));
-
-  await supabaseUpsert('omie_current_account_transactions', rows, 'omie_id');
-  return rows.length;
+  return {
+    saldo_atual: resp.nSaldoAtual ?? null,
+    saldo_disponivel: resp.nSaldoDisponivel ?? null,
+  };
 }
 
 async function main() {
   assertEnv();
   const contas = await syncCadastroContas();
 
-  if (!FETCH_MOVIMENTOS) {
-    console.log('FETCH_MOVIMENTOS=false — pulando extrato. Só cadastro foi atualizado.');
-    return;
-  }
-
-  console.log(`Buscando extrato de ${contas.length} contas...`);
-  let totalLancamentos = 0;
+  console.log(`Buscando saldo de ${contas.length} contas...`);
   for (const conta of contas) {
     try {
-      const n = await syncExtratoConta(conta);
-      totalLancamentos += n;
-      console.log(`  -> [${conta.descricao}] ${n} lançamentos.`);
+      const { saldo_atual, saldo_disponivel } = await syncSaldoConta(conta);
+      await supabaseUpsert('omie_current_accounts', [{
+        omie_id: String(conta.nCodCC),
+        saldo_atual,
+        saldo_disponivel,
+        saldo_atualizado_em: new Date().toISOString(),
+      }], 'omie_id');
+      console.log(`  -> [${conta.descricao}] saldo_atual = ${saldo_atual}`);
       // pequena pausa entre chamadas pra não estourar rate limit do Omie
       await new Promise(r => setTimeout(r, 400));
     } catch (err) {
@@ -217,7 +187,7 @@ async function main() {
       // continua pras próximas contas em vez de derrubar o sync inteiro
     }
   }
-  console.log(`Concluído. Total de lançamentos processados: ${totalLancamentos}.`);
+  console.log('Concluído. Saldo atualizado em todas as contas processadas.');
 }
 
 main().catch(err => {
